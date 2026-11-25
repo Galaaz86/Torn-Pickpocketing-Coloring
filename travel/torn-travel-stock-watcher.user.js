@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Torn Travel Stock Restock Watcher
 // @namespace    https://www.torn.com/
-// @version      1.0.2
-// @description  Watch travel-shop items and flash and sound an alert when their stock returns
+// @version      1.0.3
+// @description  Watch travel-shop items and flash and sound an alert until dismissed when stock returns
 // @author       Galaaz86 [4178341]
 // @license      MIT License
 // @match        https://www.torn.com/page.php?sid=travel*
@@ -19,10 +19,12 @@
 	window.__TORN_TRAVEL_STOCK_WATCHER_RUNNING__ = true;
 
 	const STORAGE_KEY = 'TORN_TRAVEL_STOCK_WATCHER_ITEMS';
+	const ALERT_SOUND_INTERVAL_MS = 1800;
 	const stockByItem = new Map();
 	const alertingItems = new Set();
 	const watchedItems = loadWatchedItems();
 	let audioContext = null;
+	let alertSoundInterval = null;
 
 	function prepareAudio() {
 		if (!window.AudioContext) return;
@@ -178,6 +180,12 @@
 		}
 	}
 
+	function startAlertSound() {
+		if (alertSoundInterval !== null) return;
+		playAlertSound();
+		alertSoundInterval = window.setInterval(playAlertSound, ALERT_SOUND_INTERVAL_MS);
+	}
+
 	function flashPage() {
 		if (document.querySelector('.torn-stock-watch-flash')) return;
 		const flash = document.createElement('div');
@@ -187,6 +195,10 @@
 
 	function stopAlert() {
 		alertingItems.clear();
+		if (alertSoundInterval !== null) {
+			window.clearInterval(alertSoundInterval);
+			alertSoundInterval = null;
+		}
 		document.querySelector('.torn-stock-watch-flash')?.remove();
 	}
 
@@ -208,7 +220,7 @@
 			if (previousStock === 0 && stock > 0 && watchedItems.has(itemKey)) {
 				alertingItems.add(itemKey);
 				flashPage();
-				playAlertSound();
+				startAlertSound();
 			}
 			if (stock === 0 && alertingItems.delete(itemKey) && alertingItems.size === 0) {
 				document.querySelector('.torn-stock-watch-flash')?.remove();
