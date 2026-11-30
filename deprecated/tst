@@ -1,0 +1,21 @@
+function testRestockIn10Seconds() {
+		const cell = [...document.querySelectorAll('[data-tt-content-type="stock"]')]
+			.find(cell => {
+			const row = cell.closest('li');
+			const match = cell.textContent.trim().match(/([\d,]+)\s*$/);
+			return row?.querySelector('.torn-stock-watch-control input')?.checked
+				&& match
+				&& Number(match[1].replace(/,/g, '')) === 0;
+			});
+
+		if (!cell) {
+			console.warn('No watched item with 0 stock found. Check a Watch box for an item at 0.');
+			return;
+		}
+
+		console.log('Test restock scheduled in 10 seconds.');
+		setTimeout(() => {
+			cell.textContent = cell.textContent.replace(/([\d,]+)\s*$/, '2');
+			console.log('Displayed stock changed to 2.');
+		}, 10_000);
+	}

@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Torn Travel Stock Restock Watcher
 // @namespace    https://www.torn.com/
-// @version      1.0.3
-// @description  Watch travel-shop items and flash and sound an alert until dismissed when stock returns
+// @version      1.0.7
+// @description  Watch travel-shop items and flash, sound, and notify when stock returns
 // @author       Galaaz86 [4178341]
 // @license      MIT License
 // @match        https://www.torn.com/page.php?sid=travel*
@@ -19,22 +19,32 @@
 	window.__TORN_TRAVEL_STOCK_WATCHER_RUNNING__ = true;
 
 	const STORAGE_KEY = 'TORN_TRAVEL_STOCK_WATCHER_ITEMS';
-	const ALERT_SOUND_INTERVAL_MS = 1800;
+	const ALERT_SOUND_DURATION = 1.8;
 	const stockByItem = new Map();
 	const alertingItems = new Set();
+	const activeNotifications = new Set();
 	const watchedItems = loadWatchedItems();
 	let audioContext = null;
-	let alertSoundInterval = null;
+	let alertSoundBufferPromise = null;
+	let alertSoundSource = null;
+	let alertSoundStarting = false;
+	let alertSoundRequested = false;
 
 	function prepareAudio() {
-		if (!window.AudioContext) return;
+		if (!window.AudioContext) {
+			console.error('[Travel Stock Watcher] Web Audio is not supported; alert sound is unavailable.');
+			return;
+		}
 		try {
 			if (!audioContext) audioContext = new AudioContext();
-			if (audioContext.state === 'suspended') {
-				audioContext.resume().catch(error => {
-					console.error('[Travel Stock Watcher] Could not enable alert sound.', error);
-				});
-			}
+			const resume = audioContext.state === 'suspended'
+				? audioContext.resume()
+				: Promise.resolve();
+			resume.then(() => {
+				if (alertSoundRequested && audioContext.state === 'running') playAlertSound();
+			}).catch(error => {
+				console.error('[Travel Stock Watcher] Could not enable alert sound.', error);
+			});
 		} catch (error) {
 			console.error('[Travel Stock Watcher] Could not initialize alert sound.', error);
 		}
@@ -59,6 +69,45 @@
 			localStorage.setItem(STORAGE_KEY, JSON.stringify([...watchedItems]));
 		} catch (error) {
 			console.error('[Travel Stock Watcher] Could not save watched items.', error);
+		}
+	}
+
+	async function requestNotificationPermission() {
+		if (!window.Notification) {
+			console.warn('[Travel Stock Watcher] Desktop notifications are not supported by this browser.');
+			return;
+		}
+		if (Notification.permission === 'default') {
+			try {
+				const permission = await Notification.requestPermission();
+				if (permission !== 'granted') {
+					console.warn('[Travel Stock Watcher] Desktop notifications were not enabled.');
+				}
+			} catch (error) {
+				console.error('[Travel Stock Watcher] Could not request notification permission.', error);
+			}
+		} else if (Notification.permission === 'denied') {
+			console.warn('[Travel Stock Watcher] Desktop notifications are blocked; allow them in browser site settings.');
+		}
+	}
+
+	function showRestockNotification(itemName, stock) {
+		if (!window.Notification || Notification.permission !== 'granted') return;
+
+		try {
+			const notification = new Notification('Torn travel stock restocked', {
+				body: `${itemName} is back in stock (${stock}).`,
+				tag: `torn-travel-stock-${itemName}`,
+				requireInteraction: true,
+			});
+			activeNotifications.add(notification);
+			notification.onclose = () => activeNotifications.delete(notification);
+			notification.onclick = () => {
+				window.focus();
+				stopAlert();
+			};
+		} catch (error) {
+			console.error('[Travel Stock Watcher] Could not show restock notification.', error);
 		}
 	}
 
@@ -118,6 +167,7 @@
 			prepareAudio();
 			if (checkbox.checked) {
 				watchedItems.add(itemKey);
+				requestNotificationPermission();
 			} else {
 				watchedItems.delete(itemKey);
 			}
@@ -130,10 +180,10 @@
 		nameCell.appendChild(control);
 	}
 
-	function playBeep(startTime) {
-		const oscillator = audioContext.createOscillator();
-		const filter = audioContext.createBiquadFilter();
-		const gain = audioContext.createGain();
+	function playBeep(context, startTime) {
+		const oscillator = context.createOscillator();
+		const filter = context.createBiquadFilter();
+		const gain = context.createGain();
 		const duration = 0.28;
 
 		oscillator.type = 'sawtooth';
@@ -148,42 +198,61 @@
 		gain.gain.exponentialRampToValueAtTime(0.0001, startTime + duration);
 		oscillator.connect(filter);
 		filter.connect(gain);
-		gain.connect(audioContext.destination);
+		gain.connect(context.destination);
 		oscillator.start(startTime);
 		oscillator.stop(startTime + duration);
 	}
 
-	function playAlertSound() {
-		if (!audioContext) return;
-
-		function play() {
-			const now = audioContext.currentTime;
-			const gap = 0.35;
-			for (let beep = 0; beep < 5; beep++) {
-				playBeep(now + gap * beep);
+	function getAlertSoundBuffer() {
+		if (!alertSoundBufferPromise) {
+			const OfflineAudioContext = window.OfflineAudioContext;
+			if (!OfflineAudioContext) {
+				throw new Error('OfflineAudioContext is not supported.');
 			}
+
+			const sampleRate = audioContext.sampleRate;
+			const offlineContext = new OfflineAudioContext(
+				1,
+				Math.ceil(sampleRate * ALERT_SOUND_DURATION),
+				sampleRate,
+			);
+			for (let beep = 0; beep < 5; beep++) {
+				playBeep(offlineContext, beep * 0.35);
+			}
+			alertSoundBufferPromise = offlineContext.startRendering();
 		}
+		return alertSoundBufferPromise;
+	}
+
+	async function playAlertSound() {
+		if (!audioContext || alertSoundSource || alertSoundStarting) return;
+		alertSoundStarting = true;
 
 		try {
-			if (audioContext.state === 'suspended') {
-				audioContext.resume().then(play).catch(error => {
-					console.error('[Travel Stock Watcher] Could not play alert sound.', error);
-				});
-				return;
-			}
+			if (audioContext.state === 'suspended') await audioContext.resume();
 			if (audioContext.state !== 'running') {
 				throw new Error(`Audio context is ${audioContext.state}.`);
 			}
-			play();
+
+			const buffer = await getAlertSoundBuffer();
+			if (!alertSoundRequested || alertSoundSource) return;
+
+			alertSoundSource = audioContext.createBufferSource();
+			alertSoundSource.buffer = buffer;
+			alertSoundSource.loop = true;
+			alertSoundSource.connect(audioContext.destination);
+			alertSoundSource.start();
 		} catch (error) {
 			console.error('[Travel Stock Watcher] Could not play alert sound.', error);
+		} finally {
+			alertSoundStarting = false;
 		}
 	}
 
 	function startAlertSound() {
-		if (alertSoundInterval !== null) return;
+		if (alertSoundRequested) return;
+		alertSoundRequested = true;
 		playAlertSound();
-		alertSoundInterval = window.setInterval(playAlertSound, ALERT_SOUND_INTERVAL_MS);
 	}
 
 	function flashPage() {
@@ -195,10 +264,14 @@
 
 	function stopAlert() {
 		alertingItems.clear();
-		if (alertSoundInterval !== null) {
-			window.clearInterval(alertSoundInterval);
-			alertSoundInterval = null;
+		alertSoundRequested = false;
+		if (alertSoundSource) {
+			alertSoundSource.stop();
+			alertSoundSource.disconnect();
+			alertSoundSource = null;
 		}
+		activeNotifications.forEach(notification => notification.close());
+		activeNotifications.clear();
 		document.querySelector('.torn-stock-watch-flash')?.remove();
 	}
 
@@ -221,6 +294,7 @@
 				alertingItems.add(itemKey);
 				flashPage();
 				startAlertSound();
+				showRestockNotification(itemName, stock);
 			}
 			if (stock === 0 && alertingItems.delete(itemKey) && alertingItems.size === 0) {
 				document.querySelector('.torn-stock-watch-flash')?.remove();
@@ -230,7 +304,9 @@
 	}
 
 	addStyles();
-	document.addEventListener('pointerdown', prepareAudio, { once: true, capture: true });
+	prepareAudio();
+	document.addEventListener('pointerdown', prepareAudio, true);
+	document.addEventListener('keydown', prepareAudio, true);
 	document.addEventListener('click', stopAlert, true);
 	scanRows();
 	new MutationObserver(scanRows).observe(document.body, {

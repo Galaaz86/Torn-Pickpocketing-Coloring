@@ -33,6 +33,8 @@
 		textarea { min-height: 190px; resize: vertical; line-height: 1.5; }
 		.field { margin-bottom: 16px; }
 		.discount-input { max-width: 180px; }
+		.remember-key-label { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-weight: 400; }
+		.remember-key-label input { width: auto; margin: 0; }
 		.hint, .privacy { margin: 7px 0 0; color: #999; font-size: 13px; }
 		.privacy { padding: 10px 12px; border-left: 3px solid #6e8f65; background: #202820; }
 		button {
@@ -51,6 +53,20 @@
 		.status.error { color: #ff8d8d; }
 		.status.success { color: #87d79a; }
 		.results { display: none; }
+		dialog {
+			width: min(680px, calc(100vw - 24px));
+			max-height: 80vh;
+			padding: 20px;
+			border: 1px solid #555;
+			border-radius: 9px;
+			background: #242424;
+			color: #e0e0e0;
+		}
+		dialog::backdrop { background: rgb(0 0 0 / 70%); }
+		dialog h2 { margin: 0 0 8px; color: #e8c84a; }
+		.copy-part-buttons { display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: 8px; max-height: 45vh; overflow-y: auto; padding: 2px; }
+		.copy-part-buttons button { padding: 8px 12px; }
+		.dialog-actions { display: flex; justify-content: flex-end; margin-top: 12px; }
 		.summary { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px 20px; margin-bottom: 12px; }
 		.total-label { color: #aaa; }
 		.total { color: #e8c84a; font-size: 28px; font-weight: 700; font-variant-numeric: tabular-nums; }
@@ -64,6 +80,7 @@
 		.sort-indicator { display: inline-block; min-width: 1em; margin-left: 4px; color: #aaa; }
 		td.number, th.number { text-align: right; white-space: nowrap; }
 		tr.unpriced td { color: #999; }
+		.copy-actions { margin-top: 14px; }
 		.footnote { margin: 12px 0 0; color: #999; font-size: 13px; }
 
 		@media (max-width: 600px) {
@@ -82,7 +99,11 @@
 			<div class="field">
 				<label for="api-key">Torn API key (public access)</label>
 				<input id="api-key" type="password" autocomplete="off" spellcheck="false" placeholder="Enter your public access API key">
-				<p class="privacy">The key is sent directly to Torn's API for the item catalog request. This page does not store it or send it to any other service.</p>
+				<label class="remember-key-label" for="remember-api-key">
+					<input id="remember-api-key" type="checkbox">
+					Remember key on this device
+				</label>
+				<p class="privacy">The key is sent directly to Torn's API for the item catalog request. If you opt in, it is saved in this browser's local storage (not encrypted or sent to this page's server). Anyone with access to this browser profile or scripts running on this page's origin may be able to read it.</p>
 			</div>
 			<div class="field">
 				<label for="trade-text">Trade text</label>
@@ -119,20 +140,40 @@
 					<tbody id="results-body"></tbody>
 				</table>
 			</div>
+			<div class="copy-actions">
+				<button id="copy-results" type="button">Copy for Discord</button>
+				<p id="copy-status" class="status" role="status" aria-live="polite"></p>
+			</div>
 			<p class="footnote">This is an estimate based on Torn API item market-price values, not a guaranteed sale price or the total of current individual listings. Market values can change.</p>
 		</section>
+
+		<dialog id="copy-dialog" aria-labelledby="copy-dialog-title">
+			<h2 id="copy-dialog-title">Copy estimate in parts</h2>
+			<p>The estimate is too long for one Discord message. Copy each part and send them in order.</p>
+			<div id="copy-part-buttons" class="copy-part-buttons"></div>
+			<p id="copy-part-status" class="status" role="status" aria-live="polite"></p>
+			<form method="dialog" class="dialog-actions">
+				<button type="submit">Close</button>
+			</form>
+		</dialog>
 	</main>
 
 	<script>
 		'use strict';
 
 		const apiKeyInput = document.getElementById('api-key');
+		const rememberApiKeyInput = document.getElementById('remember-api-key');
 		const tradeTextInput = document.getElementById('trade-text');
 		const discountInput = document.getElementById('discount');
 		const estimateButton = document.getElementById('estimate');
 		const statusElement = document.getElementById('status');
 		const resultsSection = document.getElementById('results');
 		const resultsBody = document.getElementById('results-body');
+		const copyResultsButton = document.getElementById('copy-results');
+		const copyStatusElement = document.getElementById('copy-status');
+		const copyDialog = document.getElementById('copy-dialog');
+		const copyPartButtons = document.getElementById('copy-part-buttons');
+		const copyPartStatusElement = document.getElementById('copy-part-status');
 		const totalElement = document.getElementById('total');
 		const discountTotalElement = document.getElementById('discount-total');
 		const discountTotalLabel = document.getElementById('discount-total-label');
@@ -147,6 +188,8 @@
 			maximumFractionDigits: 0,
 		});
 		const quantityFormat = new Intl.NumberFormat('en-US');
+		const apiKeyStorageKey = 'torn-trade-value-estimator-api-key';
+		const maxDiscordMessageLength = 1999;
 
 		function parseTrade(text) {
 			const items = new Map();
@@ -175,6 +218,33 @@
 			statusElement.className = `status${kind ? ` ${kind}` : ''}`;
 		}
 
+		function loadSavedApiKey() {
+			try {
+				const savedApiKey = localStorage.getItem(apiKeyStorageKey);
+				if (savedApiKey) {
+					apiKeyInput.value = savedApiKey;
+					rememberApiKeyInput.checked = true;
+				}
+			} catch (error) {
+				console.error('[Torn Trade Value Estimator] Could not load the saved API key.', error);
+				setStatus('Could not access browser storage to load the saved key.', 'error');
+			}
+		}
+
+		function saveApiKeyPreference() {
+			try {
+				const apiKey = apiKeyInput.value.trim();
+				if (rememberApiKeyInput.checked && apiKey) {
+					localStorage.setItem(apiKeyStorageKey, apiKey);
+				} else {
+					localStorage.removeItem(apiKeyStorageKey);
+				}
+			} catch (error) {
+				console.error('[Torn Trade Value Estimator] Could not update the saved API key.', error);
+				setStatus('Could not update the saved key in browser storage.', 'error');
+			}
+		}
+
 		function getMarketPrice(item) {
 			const price = item?.value?.market_price;
 			return Number.isSafeInteger(price) && price > 0 ? price : null;
@@ -187,9 +257,9 @@
 			row.appendChild(cell);
 		}
 
-		function renderRows() {
+		function getSortedRows() {
 			const discount = Number(discountInput.value) / 100;
-			const sortedRows = resultRows.map(item => ({
+			return resultRows.map(item => ({
 				...item,
 				discountPrice: item.marketPrice === null ? null : Math.round(item.marketPrice * discount),
 				discountTotal: item.marketPrice === null ? null : Math.round(item.marketPrice * discount) * item.quantity,
@@ -201,6 +271,11 @@
 				if (typeof left === 'string') return left.localeCompare(right) * sortDirection;
 				return (left - right) * sortDirection;
 			});
+		}
+
+		function renderRows() {
+			const discount = Number(discountInput.value) / 100;
+			const sortedRows = getSortedRows();
 			resultsBody.replaceChildren();
 
 			for (const item of sortedRows) {
@@ -224,6 +299,162 @@
 				const active = header.dataset.sort === sortKey;
 				header.setAttribute('aria-sort', active ? (sortDirection === 1 ? 'ascending' : 'descending') : 'none');
 				header.querySelector('.sort-indicator').textContent = active ? (sortDirection === 1 ? '▲' : '▼') : '';
+			}
+		}
+
+		function makeShareChunks() {
+			const discount = Number(discountInput.value) / 100;
+			const discountTotal = resultRows.reduce((sum, item) => {
+				return sum + (item.marketPrice === null ? 0 : Math.round(item.marketPrice * discount) * item.quantity);
+			}, 0);
+			const escapeCell = value => String(value).replace(/\|/g, '/').replace(/[\t\r\n`]+/g, ' ');
+			const shareMoneyFormat = value => moneyFormat.format(value).replace(/^\$/, '');
+			const headers = ['Item', 'Qty', 'Mkt/unit', 'Mkt total', `${discountInput.value}%/unit`, `${discountInput.value}% total`];
+			const rows = getSortedRows().map(item => [
+				escapeCell(item.name),
+				quantityFormat.format(item.quantity),
+				item.marketPrice === null ? escapeCell(item.priceStatus) : shareMoneyFormat(item.marketPrice),
+				item.marketTotal === null ? '—' : shareMoneyFormat(item.marketTotal),
+				item.discountPrice === null ? '—' : shareMoneyFormat(item.discountPrice),
+				item.discountTotal === null ? '—' : shareMoneyFormat(item.discountTotal),
+			]);
+			const widths = headers.map((header, index) => rows.reduce((width, row) => Math.max(width, row[index].length), header.length));
+			const formatRow = cells => cells.map((cell, index) => index === 0 ? cell.padEnd(widths[index]) : cell.padStart(widths[index])).join(' ');
+			const tableHeader = formatRow(headers);
+			const tableRows = rows.map(formatRow);
+
+			const total = resultRows.reduce((sum, item) => sum + (item.marketTotal ?? 0), 0);
+			const unpriced = resultRows.length - resultRows.filter(item => item.marketPrice !== null).length;
+			const summaryLines = [
+				'',
+				`**Market:** ${moneyFormat.format(total)}`,
+				`**${discountInput.value}%:** ${moneyFormat.format(discountTotal)}`,
+			];
+			if (unpriced) summaryLines.push(`${unpriced} unpriced excluded.`);
+
+			const linesFor = (rowsInPart, title, includeSummary) => [
+				title,
+				'```text',
+				tableHeader,
+				...rowsInPart,
+				'```',
+				...(includeSummary ? summaryLines : []),
+			];
+			const partNumberPlaceholder = '9'.repeat(String(tableRows.length).length);
+			const placeholderTitle = `**Torn trade (USD) - Part ${partNumberPlaceholder}/${partNumberPlaceholder}**`;
+			const groups = [];
+			let currentGroup = [];
+
+			for (const row of tableRows) {
+				const candidate = [...currentGroup, row];
+				const candidateLength = linesFor(candidate, placeholderTitle, false).join('\n').length;
+				if (currentGroup.length && candidateLength > maxDiscordMessageLength) {
+					groups.push(currentGroup);
+					currentGroup = [row];
+				} else {
+					currentGroup = candidate;
+				}
+
+				if (linesFor(currentGroup, placeholderTitle, false).join('\n').length > maxDiscordMessageLength) {
+					throw new Error('A table row is too long to fit in a Discord message.');
+				}
+			}
+			if (currentGroup.length) groups.push(currentGroup);
+
+			while (groups.length && linesFor(groups[groups.length - 1], placeholderTitle, true).join('\n').length > maxDiscordMessageLength) {
+				const lastGroup = groups[groups.length - 1];
+				if (lastGroup.length === 1) {
+					throw new Error('A table row is too long to fit in a Discord message.');
+				}
+				groups.push([lastGroup.pop()]);
+			}
+
+			return groups.map((group, index) => {
+				const title = groups.length === 1
+					? '**Torn trade (USD)**'
+					: `**Torn trade (USD) - Part ${index + 1}/${groups.length}**`;
+				const includeSummary = index === groups.length - 1;
+				const chunk = linesFor(group, title, includeSummary).join('\n');
+				if (chunk.length > maxDiscordMessageLength) {
+					throw new Error('A Discord message part exceeds the character limit.');
+				}
+				return chunk;
+			});
+		}
+
+		function showCopyDialog(chunks) {
+			copyPartButtons.replaceChildren();
+			copyPartStatusElement.textContent = '';
+			copyPartStatusElement.className = 'status';
+
+			chunks.forEach((chunk, index) => {
+				const partNumber = index + 1;
+				const button = document.createElement('button');
+				button.type = 'button';
+				button.textContent = `Copy ${partNumber}`;
+				button.setAttribute('aria-label', `Copy part ${partNumber} of ${chunks.length}`);
+				button.addEventListener('click', () => copySharePart(chunk, partNumber, button));
+				copyPartButtons.appendChild(button);
+			});
+
+			copyStatusElement.textContent = `Estimate split into ${chunks.length} messages. Copy and send each part in order.`;
+			copyStatusElement.className = 'status';
+			copyDialog.showModal();
+		}
+
+		async function copySharePart(text, partNumber, button) {
+			button.disabled = true;
+			copyPartStatusElement.textContent = '';
+			copyPartStatusElement.className = 'status';
+			try {
+				await navigator.clipboard.writeText(text);
+				copyPartStatusElement.textContent = `Part ${partNumber} copied. Paste it into Discord as a separate message.`;
+				copyPartStatusElement.className = 'status success';
+			} catch (error) {
+				console.error(`[Torn Trade Value Estimator] Could not copy estimate part ${partNumber}.`, error);
+				copyPartStatusElement.textContent = `Could not copy part ${partNumber}. Check clipboard permissions and try again.`;
+				copyPartStatusElement.className = 'status error';
+			} finally {
+				button.disabled = false;
+			}
+		}
+
+		async function copyResults() {
+			const discount = Number(discountInput.value);
+			if (discountInput.value === '' || !Number.isFinite(discount) || discount < 0 || discount > 100) {
+				copyStatusElement.textContent = 'Discount must be a percentage from 0 to 100 before copying.';
+				copyStatusElement.className = 'status error';
+				return;
+			}
+
+			let chunks;
+			try {
+				chunks = makeShareChunks();
+			} catch (error) {
+				console.error('[Torn Trade Value Estimator] Could not format estimate for Discord.', error);
+				copyStatusElement.textContent = `Could not format the estimate: ${error.message}`;
+				copyStatusElement.className = 'status error';
+				return;
+			}
+
+			if (chunks.length > 1) {
+				showCopyDialog(chunks);
+				return;
+			}
+
+			copyResultsButton.disabled = true;
+			copyStatusElement.textContent = '';
+			copyStatusElement.className = 'status';
+			try {
+				await navigator.clipboard.writeText(chunks[0]);
+				copyStatusElement.textContent = 'Estimate copied. Paste it into Discord to share.';
+				copyStatusElement.className = 'status success';
+			} catch (error) {
+				console.error('[Torn Trade Value Estimator] Could not copy estimate.', error);
+				copyStatusElement.textContent = 'Could not copy the estimate. Check clipboard permissions and try again.';
+				copyStatusElement.className = 'status error';
+			} finally {
+				copyResultsButton.disabled = false;
 			}
 		}
 
@@ -336,7 +567,11 @@
 			}
 		});
 
+		loadSavedApiKey();
+		apiKeyInput.addEventListener('input', saveApiKeyPreference);
+		rememberApiKeyInput.addEventListener('change', saveApiKeyPreference);
 		estimateButton.addEventListener('click', estimate);
+		copyResultsButton.addEventListener('click', copyResults);
 	</script>
 </body>
 </html>
